@@ -1,0 +1,143 @@
+// === Population-weighted LST prototype for Lahore (GEE) ===
+// Paste into https://code.earthengine.google.com/ and Run.
+
+// 1) Define study area: Lahore center + 30 km buffer
+var lahoreCenter = ee.Geometry.Point(74.3436, 31.5204); // (lon, lat) Lahore approx.
+var radiusKm = 30;
+var studyArea = lahoreCenter.buffer(radiusKm * 1000).bounds();
+Map.centerObject(lahoreCenter, 10);
+Map.addLayer(studyArea, {color: '000000'}, 'Study area boundary');
+
+// 2) Time period (example: summer months June-Aug for years 2020-2024)
+var start = '2020-06-01';
+var end   = '2024-08-31';
+
+// 3) Load MODIS 8-day LST product (MOD11A2). Band: 'LST_Day_1km' (scale 0.02, Kelvin)
+// Note: If your account does not show MOD11A2, choose another LST product (e.g., MYD11A2).
+var modis = ee.ImageCollection('MODIS/006/MOD11A2')  // MODIS Terra 8-day LST
+             .filterDate(start, end)
+             .select('LST_Day_1km')
+             .filterBounds(studyArea);
+
+// Convert to Celsius: scale factor 0.02, Kelvin -> Celsius
+var lstC_collection = modis.map(function(img){
+  return img.multiply(0.02).subtract(273.15)
+            .copyProperties(img, ['system:time_start']);
+});
+
+// 4) Compute mean LST over the period
+var lstMean = lstC_collection.mean().clip(studyArea);
+Map.addLayer(lstMean, {min:15, max:45, palette: ['04006d','0b60b7','3bb44a','ffd700','ff6b00','b30000']}, 'Mean LST (C)');
+
+// 5) Get NDVI (as an auxiliary layer) from MODIS vegetation product (MOD13Q1)
+var ndvi = ee.ImageCollection('MODIS/006/MOD13Q1')
+           .filterDate(start, end)
+           .select('NDVI')
+           .filterBounds(studyArea)
+           .map(function(img){ return img.multiply(0.0001).copyProperties(img, ['system:time_start']); });
+
+var ndviMean = ndvi.mean().clip(studyArea);
+Map.addLayer(ndviMean, {min:0, max:0.8, palette: ['ffffff','ade6a1','2e8b57']}, 'Mean NDVI');
+
+// 6) Load population raster: try WorldPop first, fallback to CIESIN GPW
+// NOTE: dataset IDs in GEE may vary by account. If these throw "Asset not found",
+// replace with a population raster you have (or upload a GeoTIFF).
+var pop = null;
+try {
+  pop = ee.Image('WorldPop/POP/AFG/2015'); // example placeholder ID - often not available
+} catch(e) {
+  // fallback to gridded population (GPWv4) - change ID if not present in your GEE
+  pop = ee.Image('CIESIN/GPWv4/GPW_Population_Density').select('population_density');
+}
+// If the above IDs don't work in your account, replace 'pop' with a dataset you have:
+// e.g., pop = ee.Image('WORLDPOP/POP/2020') or upload your local raster.
+
+// Clip & visualize population
+var popClipped = pop.clip(studyArea);
+Map.addLayer(popClipped, {min:0, max:5000}, 'Population (raster)');
+
+// 7) Prepare population and LST for weighting: ensure same projection/resolution
+// Reproject pop to LST's projection/resolution for consistent weighting.
+var lstProj = lstMean.projection();
+var popResampled = popClipped.reproject({crs: lstProj.crs(), scale: lstProj.nominalScale()});
+
+// 8) Compute population-weighted mean LST across the study area
+// Multiply pixel LST by population, sum, then divide by total population in area.
+var lstTimesPop = lstMean.multiply(popResampled);
+
+// Sum of (LST * pop)
+var numerator = lstTimesPop.reduceRegion({
+  reducer: ee.Reducer.sum(),
+  geometry: studyArea,
+  scale: lstProj.nominalScale(),
+  maxPixels: 1e13
+});
+
+// Sum of pop
+var denom = popResampled.reduceRegion({
+  reducer: ee.Reducer.sum(),
+  geometry: studyArea,
+  scale: lstProj.nominalScale(),
+  maxPixels: 1e13
+});
+
+// Print results
+print('Numerator (sum LST*pop):', numerator);
+print('Denominator (sum pop):', denom);
+
+var numVal = ee.Number(numerator.get(lstMean.bandNames().get(0)));
+var denVal = ee.Number(denom.get(popResampled.bandNames().get(0)));
+
+// Guard against division by zero
+var popWeightedLST = ee.Algorithms.If(denVal.gt(0), numVal.divide(denVal), null);
+
+print('Population-weighted mean LST (C):', popWeightedLST);
+
+// 9) Also compute per-pixel LST percentiles and histogram for exploration
+var lstStats = lstC_collection.reduce(ee.Reducer.percentile([10,50,90])).clip(studyArea);
+Map.addLayer(lstStats.select('LST_Day_1km_p50'), {min:15, max:45}, 'Median LST (C)');
+
+// 10) Chart: LST distribution vs population (sample scatter or a weighted histogram)
+var samples = lstMean.addBands(popResampled).sample({
+  region: studyArea,
+  scale: lstProj.nominalScale(),
+  numPixels: 5000,
+  seed: 1,
+  geometries: false
+});
+
+// Convert to FeatureCollection and chart
+var chart = ui.Chart.feature.histogram({
+  features: samples,
+  property: 'LST_Day_1km'  // adjust name if band name differs
+}).setOptions({
+  title: 'Histogram of mean LST (sampled pixels)',
+  hAxis: {title: 'LST (C)'},
+  vAxis: {title: 'Pixel count'}
+});
+print(chart);
+
+// 11) Export population-weighted LST value as a CSV to Drive (uncomment to enable)
+ /*
+Export.table.toDrive({
+  collection: ee.FeatureCollection([ee.Feature(null, {'pop_weighted_LST_C': popWeightedLST})]),
+  description: 'Lahore_pop_weighted_LST',
+  fileFormat: 'CSV'
+});
+*/
+
+// 12) Export map raster (mean LST) to Drive (uncomment to enable)
+ /*
+Export.image.toDrive({
+  image: lstMean.float(),
+  description: 'Lahore_mean_LST_C',
+  folder: 'GEE_exports',
+  scale: lstProj.nominalScale(),
+  region: studyArea,
+  maxPixels: 1e13
+});
+*/
+
+// 13) Helpful visualization layers toggles
+var legend = ui.Panel({style:{position: 'bottom-left'}});
+Map.add(legend);
